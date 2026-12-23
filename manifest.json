@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "id": "newtorob.logit",
+  "name": "Logit",
+  "version": "1.0.0",
+  "author": "Rob Newton",
+  "license": "AGPL-3.0",
+  "description": "Live visual token-confidence and branching multiverse debugger for local LLMs on Omarchy. Stream tokens from local llama-server, Ollama, LM Studio, or vLLM with probability-tinted nodes, click ghost runner-up forks to grow live alternate paths, compare models side-by-side, and watch real GPU VRAM, KV-cache, and tok/W telemetry.",
+  "kinds": [
+    "bar-widget",
+    "overlay"
+  ],
+  "entryPoints": {
+    "barWidget": "Widget.qml",
+    "overlay": "LogitOverlay.qml"
+  },
+  "barWidget": {
+    "displayName": "Logit",
+    "description": "Visual token-confidence & branching debugger for local LLMs in the Omarchy bar. Left-click opens the interactive Branch Graph; right-click opens Stream X-Ray; middle-click opens A vs B Diff.",
+    "category": "Developer Tools",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "showLabel": true,
+      "defaultView": "graph",
+      "endpointUrl": "",
+      "temperaturePct": 70,
+      "maxTokens": 96
+    },
+    "schema": [
+      {
+        "key": "showLabel",
+        "type": "boolean",
+        "label": "Show live label in the bar",
+        "defaultValue": true,
+        "description": "Off shows only the compact 3-bar confidence glyph."
+      },
+      {
+        "key": "defaultView",
+        "type": "enum",
+        "label": "Default overlay view",
+        "options": [
+          "graph",
+          "stream",
+          "diff"
+        ],
+        "defaultValue": "graph"
+      },
+      {
+        "key": "endpointUrl",
+        "type": "string",
+        "label": "Custom loopback server URL (optional)",
+        "defaultValue": "",
+        "description": "Leave empty to auto-detect llama-server (:8080), Ollama (:11434), LM Studio (:1234), or vLLM (:8000). Strictly restricted to http://127.0.0.1, http://localhost, or http://[::1]."
+      },
+      {
+        "key": "temperaturePct",
+        "type": "integer",
+        "label": "Default temperature (×100)",
+        "min": 10,
+        "max": 140,
+        "step": 5,
+        "defaultValue": 70
+      },
+      {
+        "key": "maxTokens",
+        "type": "integer",
+        "label": "Max generated tokens per branch",
+        "min": 32,
+        "max": 256,
+        "step": 16,
+        "defaultValue": 96
+      }
+    ]
+  },
+  "keepLoaded": true
+}
