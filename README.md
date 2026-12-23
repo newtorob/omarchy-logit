@@ -93,7 +93,7 @@ Configured via `Super + Space → Setup → Plugins` or `~/.config/omarchy/shell
 ## Safety, requirements & privacy
 
 - **Requirements:** Omarchy 4 (`omarchy-shell` / Quickshell), Hyprland, Python 3 (stdlib only, zero third-party packages), and `wl-clipboard` (`wl-paste`/`wl-copy`, included in Omarchy).
-- **Strict loopback-only networking:** `logit_helper.py` validates every endpoint with `ipaddress.ip_address(...).is_loopback` and connects directly via `http.client.HTTPConnection` without following HTTP redirects. Non-loopback URLs, remote hosts, embedded credentials, and non-`http` schemes are rejected before opening a socket.
+- **Strict loopback-only networking & overall deadlines:** `logit_helper.py` validates every endpoint with `ipaddress.ip_address(...).is_loopback` (rejecting IPv4-mapped IPv6, credentials, queries, and non-`http` schemes) and connects directly via a deadline-enforcing `http.client.HTTPConnection` without following HTTP redirects. Every probe, header, body, and streaming generation request enforces an overall wall-clock deadline and byte cap, backed by UI watchdogs and clean queued restarts so an expired request can never block subsequent requests.
 - **Zero prompt leaks in `argv`:** Prompts, forked prefixes, and copied branch text are passed strictly over `stdin` (never command-line arguments).
 - **Read-only telemetry, zero daemon, zero temp files:** Reads `/proc/meminfo`, `/sys/class/drm`, `/proc/<pid>/fdinfo`, `/sys/class/hwmon`, `/sys/class/power_supply`, and optional read-only `nvidia-smi` only while the overlay is open. Only a compact bar summary is written atomically via Quickshell `FileView` to `~/.local/state/omarchy-logit/state.json` (`0700`).
 

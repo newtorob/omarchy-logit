@@ -207,7 +207,7 @@ Item {
   }
 
   Component.onDestruction: {
-    root.stopAllStreams()
+    root.stopAllProcesses()
   }
 
   function open(payloadJson) {
@@ -285,7 +285,7 @@ Item {
   function close() {
     root.opened = false
     telemetryTimer.stop()
-    root.stopAllStreams()
+    root.stopAllProcesses()
     root.syncStateFile()
   }
 
@@ -318,12 +318,20 @@ Item {
   function syncStateFile() {
     stateWriter.setText(JSON.stringify({
       serverOnline: root.liveServerMode && !root.useSandbox,
-      backend: root.activeServer ? String(root.activeServer.backend || "") : "",
-      modelName: root.activeModel,
+      backend: root.activeServer ? String(root.activeServer.backend || "").slice(0, 32) : "",
+      modelName: String(root.activeModel || "").slice(0, 48),
       lastTps: Math.round(root.lastTps * 10) / 10,
-      branchCount: Math.max(1, root.branches.length),
+      branchCount: Math.max(1, Math.min(64, root.branches.length)),
       streaming: root.isStreaming
     }))
+  }
+
+  function forceKillProcess(proc) {
+    if (!proc || !proc.running) return
+    if (typeof proc.signal === "function") {
+      try { proc.signal(9) } catch (e) {}
+    }
+    proc.running = false
   }
 
   // -------------------------------------------------------------------------
@@ -338,17 +346,61 @@ Item {
     onTriggered: root.triggerProbe()
   }
 
-  function triggerProbe() {
-    if (probeProc.running) return
-    probeProc.pendingStdin = JSON.stringify({ endpointUrl: root.customEndpointUrl })
+  Timer {
+    id: probeWatchdog
+    interval: 5500
+    onTriggered: {
+      if (probeProc.running) {
+        probeProc.aborted = true
+        probeProc.running = false
+        probeForceKill.restart()
+      }
+    }
+  }
+
+  Timer {
+    id: probeForceKill
+    interval: 500
+    onTriggered: root.forceKillProcess(probeProc)
+  }
+
+  Timer {
+    id: probeRestartTimer
+    interval: 20
+    onTriggered: {
+      if (!probeProc.running && probeProc.queuedStdin !== "" && root.opened) {
+        var nextPayload = probeProc.queuedStdin
+        probeProc.queuedStdin = ""
+        root._launchProbe(nextPayload)
+      }
+    }
+  }
+
+  function _launchProbe(payloadStr) {
+    probeRestartTimer.stop()
+    probeForceKill.stop()
+    probeProc.aborted = false
+    probeProc.pendingStdin = payloadStr
     probeProc.command = ["python3", root.helperScriptPath, "probe"]
     probeProc.stdinEnabled = true
+    probeWatchdog.restart()
     probeProc.running = true
+  }
+
+  function triggerProbe() {
+    var payloadStr = JSON.stringify({ endpointUrl: root.customEndpointUrl })
+    if (probeProc.running) {
+      probeProc.queuedStdin = payloadStr
+      return
+    }
+    root._launchProbe(payloadStr)
   }
 
   Process {
     id: probeProc
     property string pendingStdin: ""
+    property string queuedStdin: ""
+    property bool aborted: false
     stdinEnabled: true
 
     onStarted: {
@@ -362,12 +414,21 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        if (probeProc.aborted) return
         var raw = String(text || "").trim()
         if (raw.length === 0 || raw.length >= root.maxMetaBytes) return
         try {
           var res = JSON.parse(raw)
           if (res && res.ok === true) root.applyProbeResult(res)
         } catch (e) {}
+      }
+    }
+
+    onExited: {
+      probeWatchdog.stop()
+      probeForceKill.stop()
+      if (probeProc.queuedStdin !== "" && root.opened) {
+        probeRestartTimer.restart()
       }
     }
   }
@@ -450,17 +511,66 @@ Item {
   // Clipboard Grab (wl-paste) & Safe Copy (wl-copy via stdin)
   // -------------------------------------------------------------------------
 
-  function grabDesktopSelection() {
-    if (grabProc.running) return
+  Timer {
+    id: grabWatchdog
+    interval: 3000
+    onTriggered: {
+      if (grabProc.running) {
+        grabProc.aborted = true
+        grabProc.running = false
+        grabForceKill.restart()
+        root.showToast("Clipboard grab timed out")
+      }
+    }
+  }
+
+  Timer {
+    id: grabForceKill
+    interval: 500
+    onTriggered: root.forceKillProcess(grabProc)
+  }
+
+  Timer {
+    id: grabRestartTimer
+    interval: 20
+    onTriggered: {
+      if (!grabProc.running && grabProc.queuedGrab && root.opened) {
+        grabProc.queuedGrab = false
+        root._launchGrab()
+      }
+    }
+  }
+
+  function _launchGrab() {
+    grabRestartTimer.stop()
+    grabForceKill.stop()
+    grabProc.queuedGrab = false
+    grabProc.aborted = false
     grabProc.command = ["python3", root.helperScriptPath, "grab"]
+    grabWatchdog.restart()
     grabProc.running = true
+  }
+
+  function grabDesktopSelection() {
+    if (grabProc.running) {
+      grabProc.queuedGrab = true
+      grabProc.aborted = true
+      grabProc.running = false
+      grabForceKill.restart()
+      return
+    }
+    root._launchGrab()
   }
 
   Process {
     id: grabProc
+    property bool aborted: false
+    property bool queuedGrab: false
+
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        if (grabProc.aborted) return
         var raw = String(text || "").trim()
         if (raw.length === 0 || raw.length >= 16384) {
           root.showToast("No selection or clipboard text found")
@@ -480,6 +590,40 @@ Item {
         root.showToast("No selection or clipboard text found")
       }
     }
+
+    onExited: {
+      grabWatchdog.stop()
+      grabForceKill.stop()
+      if (grabProc.queuedGrab && root.opened) {
+        grabRestartTimer.restart()
+      }
+    }
+  }
+
+  Timer {
+    id: copyWatchdog
+    interval: 2500
+    onTriggered: {
+      if (copyProc.running) {
+        copyProc.running = false
+        copyForceKill.restart()
+      }
+    }
+  }
+
+  Timer {
+    id: copyForceKill
+    interval: 500
+    onTriggered: root.forceKillProcess(copyProc)
+  }
+
+  function _launchCopy(textToCopy) {
+    copyForceKill.stop()
+    copyProc.pendingStdin = textToCopy
+    copyProc.command = ["wl-copy"]
+    copyProc.stdinEnabled = true
+    copyWatchdog.restart()
+    copyProc.running = true
   }
 
   function copyActiveBranchText() {
@@ -490,16 +634,21 @@ Item {
     }
     var out = ""
     for (var i = 0; i < toks.length; i++) out += String(toks[i].text || "")
-    copyProc.pendingStdin = out.trim()
-    copyProc.command = ["wl-copy"]
-    copyProc.stdinEnabled = true
-    copyProc.running = true
-    root.showToast("Copied branch text (" + out.trim().length + " chars)")
+    var trimmed = out.trim()
+    if (copyProc.running) {
+      copyProc.queuedStdin = trimmed
+      copyProc.running = false
+      copyForceKill.restart()
+    } else {
+      root._launchCopy(trimmed)
+    }
+    root.showToast("Copied branch text (" + trimmed.length + " chars)")
   }
 
   Process {
     id: copyProc
     property string pendingStdin: ""
+    property string queuedStdin: ""
     stdinEnabled: true
     onStarted: {
       if (pendingStdin !== "") {
@@ -507,6 +656,15 @@ Item {
         pendingStdin = ""
       }
       stdinEnabled = false
+    }
+    onExited: {
+      copyWatchdog.stop()
+      copyForceKill.stop()
+      if (copyProc.queuedStdin !== "") {
+        var nextText = copyProc.queuedStdin
+        copyProc.queuedStdin = ""
+        root._launchCopy(nextText)
+      }
     }
   }
 
@@ -517,15 +675,58 @@ Item {
   function stopAllStreams() {
     sbStreamTimer.stop()
     sbDiffTimer.stop()
+    streamWatchdog.stop()
+    streamRestartTimer.stop()
+    diffWatchdogA.stop()
+    diffRestartTimerA.stop()
+    diffWatchdogB.stop()
+    diffRestartTimerB.stop()
     root._sbPendingTokens = []
     root._sbDiffQueueA = []
     root._sbDiffQueueB = []
-    if (streamProc.running) streamProc.running = false
-    if (diffProcA.running) diffProcA.running = false
-    if (diffProcB.running) diffProcB.running = false
+    streamProc.queuedRequest = null
+    streamProc.aborted = true
+    if (streamProc.running) {
+      streamProc.running = false
+      streamForceKill.restart()
+    }
+    diffProcA.queuedStdin = ""
+    diffProcA.aborted = true
+    if (diffProcA.running) {
+      diffProcA.running = false
+      diffForceKillA.restart()
+    }
+    diffProcB.queuedStdin = ""
+    diffProcB.aborted = true
+    if (diffProcB.running) {
+      diffProcB.running = false
+      diffForceKillB.restart()
+    }
     root.isStreaming = false
     root.diffStreamingA = false
     root.diffStreamingB = false
+  }
+
+  function stopAllProcesses() {
+    root.stopAllStreams()
+    probeWatchdog.stop()
+    probeRestartTimer.stop()
+    grabWatchdog.stop()
+    grabRestartTimer.stop()
+    copyWatchdog.stop()
+    probeProc.queuedStdin = ""
+    probeProc.aborted = true
+    if (probeProc.running) {
+      probeProc.running = false
+      probeForceKill.restart()
+    }
+    grabProc.queuedGrab = false
+    grabProc.aborted = true
+    if (grabProc.running) {
+      grabProc.running = false
+      grabForceKill.restart()
+    }
+    copyProc.queuedStdin = ""
   }
 
   function loadPreset(key) {
@@ -565,6 +766,7 @@ Item {
     var next = root.branches.slice()
     for (var i = 0; i < next.length; i++) {
       if (next[i].id === branchId) {
+        if (next[i].tokens.length >= 256) return
         var bCopy = Object.assign({}, next[i])
         var tCopy = bCopy.tokens.slice()
         tCopy.push(tokObj)
@@ -852,30 +1054,88 @@ Item {
     }
   }
 
-  // ---- Live Loopback Streaming Process (strict stdin JSON, zero prompts in argv) ----
-  function startLiveStream(targetBranchId, promptStr, prefixStr, tempVal) {
-    if (!root.activeServer) return
-    streamProc.targetBranchId = targetBranchId
-    streamProc.pendingStdin = JSON.stringify({
-      endpoint: root.activeServer.url,
-      backend: root.activeServer.backend,
-      model: root.activeModel,
-      prompt: promptStr,
-      prefix: prefixStr,
-      temperature: tempVal,
-      maxTokens: root.maxTokensSetting,
-      topLogprobs: 5
-    })
+  // ---- Live Loopback Streaming Process (strict stdin JSON + overall deadline recovery) ----
+  Timer {
+    id: streamWatchdog
+    interval: 33000
+    onTriggered: {
+      if (streamProc.running) {
+        streamProc.aborted = true
+        streamProc.running = false
+        streamForceKill.restart()
+      }
+      root.isStreaming = false
+      root.syncStateFile()
+      root.showToast("Request timed out — ready for next prompt")
+    }
+  }
+
+  Timer {
+    id: streamForceKill
+    interval: 600
+    onTriggered: root.forceKillProcess(streamProc)
+  }
+
+  Timer {
+    id: streamRestartTimer
+    interval: 20
+    onTriggered: {
+      if (!streamProc.running && streamProc.queuedRequest !== null && root.opened) {
+        var nextReq = streamProc.queuedRequest
+        streamProc.queuedRequest = null
+        root._launchStreamRequest(nextReq)
+      }
+    }
+  }
+
+  function _launchStreamRequest(reqObj) {
+    if (!reqObj) return
+    streamRestartTimer.stop()
+    streamForceKill.stop()
+    streamProc.queuedRequest = null
+    streamProc.aborted = false
+    streamProc.targetBranchId = reqObj.branchId
+    streamProc.pendingStdin = reqObj.payload
     streamProc.command = ["python3", root.helperScriptPath, "stream"]
     streamProc.stdinEnabled = true
     root.isStreaming = true
+    streamWatchdog.restart()
     streamProc.running = true
+  }
+
+  function startLiveStream(targetBranchId, promptStr, prefixStr, tempVal) {
+    if (!root.activeServer) return
+    var reqObj = {
+      branchId: targetBranchId,
+      payload: JSON.stringify({
+        endpoint: root.activeServer.url,
+        backend: root.activeServer.backend,
+        model: root.activeModel,
+        prompt: promptStr,
+        prefix: prefixStr,
+        temperature: tempVal,
+        maxTokens: root.maxTokensSetting,
+        topLogprobs: 5,
+        timeoutSec: 30
+      })
+    }
+    if (streamProc.running) {
+      streamProc.queuedRequest = reqObj
+      streamProc.aborted = true
+      streamProc.running = false
+      streamForceKill.restart()
+      root.isStreaming = true
+      return
+    }
+    root._launchStreamRequest(reqObj)
   }
 
   Process {
     id: streamProc
     property string targetBranchId: "b0"
     property string pendingStdin: ""
+    property bool aborted: false
+    property var queuedRequest: null
     stdinEnabled: true
 
     onStarted: {
@@ -888,6 +1148,7 @@ Item {
 
     stdout: SplitParser {
       onRead: function (line) {
+        if (streamProc.aborted) return
         var trimmed = String(line || "").trim()
         if (trimmed === "" || trimmed.length > 65536) return
         try {
@@ -908,8 +1169,12 @@ Item {
             })
             root.selectedTokenIndex = Math.max(0, root.activeTokens.length - 1)
           } else if (ev.type === "error") {
-            root.showToast("Server error: " + String(ev.message || "stream failed").slice(0, 80))
+            streamWatchdog.stop()
+            root.isStreaming = false
+            root.syncStateFile()
+            root.showToast(ev.timeout ? "Request timed out — ready for next prompt" : ("Server error: " + String(ev.message || "stream failed").slice(0, 80)))
           } else if (ev.type === "done") {
+            streamWatchdog.stop()
             root.isStreaming = false
             root.syncStateFile()
           }
@@ -918,6 +1183,13 @@ Item {
     }
 
     onExited: {
+      streamWatchdog.stop()
+      streamForceKill.stop()
+      if (streamProc.queuedRequest !== null && root.opened) {
+        streamRestartTimer.restart()
+        return
+      }
+      streamProc.queuedRequest = null
       root.isStreaming = false
       root.syncStateFile()
       if (root.opened) root.triggerProbe()
@@ -928,10 +1200,102 @@ Item {
   // View 3: A vs B Live Divergence Race
   // -------------------------------------------------------------------------
 
+  Timer {
+    id: diffWatchdogA
+    interval: 33000
+    onTriggered: {
+      if (diffProcA.running) {
+        diffProcA.aborted = true
+        diffProcA.running = false
+        diffForceKillA.restart()
+      }
+      root.diffStreamingA = false
+      root.showToast("Model A timed out — ready to race again")
+    }
+  }
+
+  Timer {
+    id: diffForceKillA
+    interval: 600
+    onTriggered: root.forceKillProcess(diffProcA)
+  }
+
+  Timer {
+    id: diffRestartTimerA
+    interval: 20
+    onTriggered: {
+      if (!diffProcA.running && diffProcA.queuedStdin !== "" && root.opened) {
+        var nextA = diffProcA.queuedStdin
+        diffProcA.queuedStdin = ""
+        root._launchDiffA(nextA)
+      }
+    }
+  }
+
+  Timer {
+    id: diffWatchdogB
+    interval: 33000
+    onTriggered: {
+      if (diffProcB.running) {
+        diffProcB.aborted = true
+        diffProcB.running = false
+        diffForceKillB.restart()
+      }
+      root.diffStreamingB = false
+      root.showToast("Model B timed out — ready to race again")
+    }
+  }
+
+  Timer {
+    id: diffForceKillB
+    interval: 600
+    onTriggered: root.forceKillProcess(diffProcB)
+  }
+
+  Timer {
+    id: diffRestartTimerB
+    interval: 20
+    onTriggered: {
+      if (!diffProcB.running && diffProcB.queuedStdin !== "" && root.opened) {
+        var nextB = diffProcB.queuedStdin
+        diffProcB.queuedStdin = ""
+        root._launchDiffB(nextB)
+      }
+    }
+  }
+
+  function _launchDiffA(payloadStr) {
+    diffRestartTimerA.stop()
+    diffForceKillA.stop()
+    diffProcA.queuedStdin = ""
+    diffProcA.aborted = false
+    diffProcA.pendingStdin = payloadStr
+    diffProcA.command = ["python3", root.helperScriptPath, "stream"]
+    diffProcA.stdinEnabled = true
+    root.diffStreamingA = true
+    diffWatchdogA.restart()
+    diffProcA.running = true
+  }
+
+  function _launchDiffB(payloadStr) {
+    diffRestartTimerB.stop()
+    diffForceKillB.stop()
+    diffProcB.queuedStdin = ""
+    diffProcB.aborted = false
+    diffProcB.pendingStdin = payloadStr
+    diffProcB.command = ["python3", root.helperScriptPath, "stream"]
+    diffProcB.stdinEnabled = true
+    root.diffStreamingB = true
+    diffWatchdogB.restart()
+    diffProcB.running = true
+  }
+
   function runDiffRace() {
     sbDiffTimer.stop()
-    if (diffProcA.running) diffProcA.running = false
-    if (diffProcB.running) diffProcB.running = false
+    diffWatchdogA.stop()
+    diffRestartTimerA.stop()
+    diffWatchdogB.stop()
+    diffRestartTimerB.stop()
     root.diffTokensA = []
     root.diffTokensB = []
 
@@ -946,7 +1310,7 @@ Item {
       root.diffTpsA = 0
       root.diffTpsB = 0
 
-      diffProcA.pendingStdin = JSON.stringify({
+      var payloadA = JSON.stringify({
         endpoint: root.activeServer.url,
         backend: root.activeServer.backend,
         model: modelA,
@@ -954,14 +1318,20 @@ Item {
         prefix: "",
         temperature: tempA,
         maxTokens: Math.min(80, root.maxTokensSetting),
-        topLogprobs: 5
+        topLogprobs: 5,
+        timeoutSec: 30
       })
-      diffProcA.command = ["python3", root.helperScriptPath, "stream"]
-      diffProcA.stdinEnabled = true
-      root.diffStreamingA = true
-      diffProcA.running = true
+      if (diffProcA.running) {
+        diffProcA.queuedStdin = payloadA
+        diffProcA.aborted = true
+        diffProcA.running = false
+        diffForceKillA.restart()
+        root.diffStreamingA = true
+      } else {
+        root._launchDiffA(payloadA)
+      }
 
-      diffProcB.pendingStdin = JSON.stringify({
+      var payloadB = JSON.stringify({
         endpoint: root.activeServer.url,
         backend: root.activeServer.backend,
         model: modelB,
@@ -969,13 +1339,26 @@ Item {
         prefix: "",
         temperature: tempB,
         maxTokens: Math.min(80, root.maxTokensSetting),
-        topLogprobs: 5
+        topLogprobs: 5,
+        timeoutSec: 30
       })
-      diffProcB.command = ["python3", root.helperScriptPath, "stream"]
-      diffProcB.stdinEnabled = true
-      root.diffStreamingB = true
-      diffProcB.running = true
+      if (diffProcB.running) {
+        diffProcB.queuedStdin = payloadB
+        diffProcB.aborted = true
+        diffProcB.running = false
+        diffForceKillB.restart()
+        root.diffStreamingB = true
+      } else {
+        root._launchDiffB(payloadB)
+      }
     } else {
+      diffProcA.queuedStdin = ""
+      diffProcA.aborted = true
+      if (diffProcA.running) { diffProcA.running = false; diffForceKillA.restart() }
+      diffProcB.queuedStdin = ""
+      diffProcB.aborted = true
+      if (diffProcB.running) { diffProcB.running = false; diffForceKillB.restart() }
+
       root.diffLabelA = "Qwen3-14B · Q8_0"
       root.diffLabelB = "Qwen3-14B · Q2_K"
       root.diffTpsA = 31.4
@@ -1020,6 +1403,8 @@ Item {
   Process {
     id: diffProcA
     property string pendingStdin: ""
+    property string queuedStdin: ""
+    property bool aborted: false
     stdinEnabled: true
     onStarted: {
       if (pendingStdin !== "") { write(pendingStdin); pendingStdin = "" }
@@ -1027,25 +1412,45 @@ Item {
     }
     stdout: SplitParser {
       onRead: function (line) {
+        if (diffProcA.aborted) return
         var s = String(line || "").trim()
         if (s === "" || s.length > 65536) return
         try {
           var ev = JSON.parse(s)
           if (ev && ev.type === "tok") {
+            if (root.diffTokensA.length >= 256) return
             if (ev.tps) root.diffTpsA = Number(ev.tps)
             var a = root.diffTokensA.slice()
             a.push({ text: String(ev.text || ""), prob: Number(ev.prob !== undefined ? ev.prob : 1), logprob: Number(ev.logprob || 0), entropy: Number(ev.entropy || 0) })
             root.diffTokensA = a
+          } else if (ev && ev.type === "error") {
+            diffWatchdogA.stop()
+            root.diffStreamingA = false
+            root.showToast(ev.timeout ? "Model A timed out" : ("Model A error: " + String(ev.message || "failed").slice(0, 60)))
+          } else if (ev && ev.type === "done") {
+            diffWatchdogA.stop()
+            root.diffStreamingA = false
           }
         } catch (e) {}
       }
     }
-    onExited: root.diffStreamingA = false
+    onExited: {
+      diffWatchdogA.stop()
+      diffForceKillA.stop()
+      if (diffProcA.queuedStdin !== "" && root.opened) {
+        diffRestartTimerA.restart()
+        return
+      }
+      diffProcA.queuedStdin = ""
+      root.diffStreamingA = false
+    }
   }
 
   Process {
     id: diffProcB
     property string pendingStdin: ""
+    property string queuedStdin: ""
+    property bool aborted: false
     stdinEnabled: true
     onStarted: {
       if (pendingStdin !== "") { write(pendingStdin); pendingStdin = "" }
@@ -1053,20 +1458,38 @@ Item {
     }
     stdout: SplitParser {
       onRead: function (line) {
+        if (diffProcB.aborted) return
         var s = String(line || "").trim()
         if (s === "" || s.length > 65536) return
         try {
           var ev = JSON.parse(s)
           if (ev && ev.type === "tok") {
+            if (root.diffTokensB.length >= 256) return
             if (ev.tps) root.diffTpsB = Number(ev.tps)
             var b = root.diffTokensB.slice()
             b.push({ text: String(ev.text || ""), prob: Number(ev.prob !== undefined ? ev.prob : 1), logprob: Number(ev.logprob || 0), entropy: Number(ev.entropy || 0) })
             root.diffTokensB = b
+          } else if (ev && ev.type === "error") {
+            diffWatchdogB.stop()
+            root.diffStreamingB = false
+            root.showToast(ev.timeout ? "Model B timed out" : ("Model B error: " + String(ev.message || "failed").slice(0, 60)))
+          } else if (ev && ev.type === "done") {
+            diffWatchdogB.stop()
+            root.diffStreamingB = false
           }
         } catch (e) {}
       }
     }
-    onExited: root.diffStreamingB = false
+    onExited: {
+      diffWatchdogB.stop()
+      diffForceKillB.stop()
+      if (diffProcB.queuedStdin !== "" && root.opened) {
+        diffRestartTimerB.restart()
+        return
+      }
+      diffProcB.queuedStdin = ""
+      root.diffStreamingB = false
+    }
   }
 
   function diffStats() {
